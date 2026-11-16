@@ -32,7 +32,8 @@ not. Generated files and binaries are removed after the run. Compilation errors 
 Coverage includes classification by ammo type (every dart type, every other value, shots that never move,
 bullets stopped within one frame), projectile invalidation, address reuse during play, pause and within one
 frame, history limits, the frame update with the mod enabled, disabled and paused, ticking and unticking
-**Infinite ammo** (also with no level loaded, and with ammo left infinite by something else),
+**Infinite ammo** (also with no scene to make the box in, with no 47, and with ammo left infinite by something
+else),
 deactivation/deletion order of the ammo override on unload, on a scene change and on unticking **Enabled**,
 another mod's override being left alone, repeated disabled frames, re-enabling, and that everything touching
 the box takes its mutex.
@@ -58,3 +59,7 @@ Before release, build the DLL against ZHMModSDK 4.2.1 on Windows and check in HI
 7. Pause/resume through FreeCam during flight. The trace should resume without a false landing or extra segment.
 8. Check normal bullets with Trace all shots both off and on, and check both depth-rendering modes.
 9. With the SDK's Player mod loaded, turn its super accuracy on and repeat 4 and 5: both mods keep working.
+10. Turn infinite ammo on in the Player mod and in BulletTracer, then untick **Enabled** in BulletTracer's
+    window: ammo must stay infinite, because the Player mod's override is not BulletTracer's to remove. Repeat,
+    unloading BulletTracer through the SDK Mods list instead. The tests cover this only against a model of the
+    game's rule (ammo is recomputed from the boxes still active), not against the game.

@@ -63,7 +63,8 @@ SetUpFn g_Original = &OriginalSetUp;
 
 std::vector<std::string> events;
 
-// 47, and the SDK's way to him. No level loaded, no 47.
+// 47, and the SDK's way to him. Two separate things can be missing: 47 himself (hitmanExists), and a scene
+// to make a box in (levelLoaded).
 struct ZHitman5 {
     bool Infinite = false;
     bool IsInfiniteAmmoEnabled() const { return Infinite; }
@@ -73,9 +74,10 @@ struct HitmanRef {
     explicit operator bool() const { return m_pInterfaceRef != nullptr; }
 };
 ZHitman5 hitman;
+bool hitmanExists = true;
 bool levelLoaded = true;
 struct Sdk {
-    HitmanRef GetLocalPlayer() { return {levelLoaded ? &hitman : nullptr}; }
+    HitmanRef GetLocalPlayer() { return {hitmanExists ? &hitman : nullptr}; }
 } sdk;
 Sdk* SDK() { return &sdk; }
 
@@ -228,7 +230,7 @@ template<class Operation> bool WaitsForTheBox(BulletTracer& tracer, Operation op
 int main() {
     int failed = 0;
     auto test = [&](const char* name, auto run) {
-        events.clear(); activeBoxes.clear(); hitman = {}; levelLoaded = true;
+        events.clear(); activeBoxes.clear(); hitman = {}; hitmanExists = true; levelLoaded = true;
         try { run(); std::cout << "PASS " << name << '\n'; }
         catch (const std::exception& error) {
             ++failed;
@@ -529,11 +531,27 @@ int main() {
         Require(events == Events{"create", "activate", "deactivate", "delete"}, "box not removed in order");
         Require(!hitman.Infinite && !tracer.m_CrippleBoxEntity && activeBoxes.empty(), "ammo still infinite");
     });
-    test("with no level loaded the Infinite ammo tick goes back off", [] {
+    test("with no scene to make a box in, the Infinite ammo tick goes back off", [] {
         BulletTracer tracer;
         levelLoaded = false;
         TickInfiniteAmmo(tracer, true);
         Require(!tracer.m_InfiniteAmmo && !tracer.m_CrippleBoxEntity && events.empty(), "tick stayed on with no box");
+        hitman.Infinite = true;
+        TickInfiniteAmmo(tracer, false);
+        Require(!tracer.m_CrippleBoxEntity && events.empty(), "untick made an entity with no scene");
+    });
+    test("with no 47 nothing reaches for him and no box is made", [] {
+        BulletTracer tracer;
+        hitmanExists = false; // A box could be made, but there is nobody to give the ammo to.
+        Frame(tracer);
+        Require(!tracer.m_HitmanInfiniteAmmo, "infinite ammo shown with no 47");
+        TickInfiniteAmmo(tracer, true);
+        Require(!tracer.m_InfiniteAmmo && !tracer.m_CrippleBoxEntity && events.empty(), "box made for nobody");
+        TickInfiniteAmmo(tracer, false);
+        tracer.m_Enabled = false; tracer.OnEnabledChanged();
+        Frame(tracer);
+        tracer.OnClearScene(nullptr, true);
+        Require(events.empty() && !tracer.m_HitmanInfiniteAmmo, "entity touched with no 47");
     });
     test("unticking resets ammo left infinite by a box deleted without Deactivate", [] {
         BulletTracer tracer;
@@ -594,6 +612,8 @@ int main() {
         Launch(tracer, projectile, eAmmoType::eAmmoGun);
         Frame(tracer, 0.f);
         Require(tracer.m_HitmanInfiniteAmmo, "the window does not show the infinite ammo");
+        Launch(tracer, projectile, eAmmoType::eAmmoSniper); // Still waiting for a frame update at the change.
+        Require(tracer.m_Traces.size() == 2 && tracer.m_NewProjectiles.size() == 1, "test set-up is not as meant");
         tracer.OnClearScene(nullptr, true);
         Require(events == Events{"create", "activate", "deactivate", "delete"}, "box left to the scene");
         Require(!hitman.Infinite && !tracer.m_InfiniteAmmo && !tracer.m_HitmanInfiniteAmmo, "ammo state kept");
