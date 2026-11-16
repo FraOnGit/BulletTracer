@@ -452,7 +452,7 @@ void BulletTracer::DrawTraces(IRenderer* p_Renderer) {
 
 // Infinite ammo is a cripple box with limited ammo turned off, as the Player mod makes it. The game keeps
 // its cripple boxes on a list and recomputes 47's abilities from that list only when a box is activated or
-// deactivated (Ghidra: ZHM5CrippleBox slots 6 and 7, recompute at 0x1403e39b0). A box's destructor just
+// deactivated (Ghidra: ZHM5CrippleBox slots 6 and 7, recompute at 0x1403ffce0). A box's destructor just
 // takes it off the list, so a box deleted without Deactivate first, by hand or by the level ending, leaves
 // the ammo infinite until the game is closed: that is why the box is always deactivated here before it goes.
 void BulletTracer::SetInfiniteAmmo() {

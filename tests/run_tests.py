@@ -29,14 +29,24 @@ def block(source, marker):
     return source[start:end]
 
 
+def words(value):
+    """Split a command line. On Windows backslashes are path separators, not escapes, and a path
+    with spaces is written in double quotes, which are not part of the word."""
+    if os.name != "nt":
+        return shlex.split(value)
+    return [word[1:-1] if len(word) >= 2 and word[0] == word[-1] == '"' else word
+            for word in shlex.split(value, posix=False)]
+
+
 def compile_command(cpp, binary):
-    compiler = shlex.split(os.environ.get("CXX", "c++"), posix=os.name != "nt")
-    extra = shlex.split(os.environ.get("CXXFLAGS", ""), posix=os.name != "nt")
-    if Path(compiler[0].strip('"')).stem.lower() == "cl":
-        return compiler + ["/nologo", "/std:c++17", "/EHsc", "/W4", "/WX"] + extra + [
+    compiler = words(os.environ.get("CXX", "c++"))
+    extra = words(os.environ.get("CXXFLAGS", ""))
+    # The detour takes the game's parameters and uses none of them: not a defect of the harness.
+    if Path(compiler[0]).stem.lower() == "cl":
+        return compiler + ["/nologo", "/std:c++17", "/EHsc", "/W4", "/WX", "/wd4100"] + extra + [
             str(cpp), f"/Fe{binary}", f"/Fo{binary.with_suffix('.obj')}"]
-    return compiler + ["-std=c++17", "-Wall", "-Wextra", "-Werror", "-pthread"] + extra + [
-        str(cpp), "-o", str(binary)]
+    return compiler + ["-std=c++17", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
+                       "-pthread"] + extra + [str(cpp), "-o", str(binary)]
 
 
 def main():
@@ -48,11 +58,14 @@ def main():
                             ("enum class EKind", "struct NewProjectile", "struct Trace"))
     methods = "\n".join(block(source, name) for name in (
         "float Distance(", "bool IsDartAmmo(", "BulletTracer::~BulletTracer()",
-        "void BulletTracer::ProjectileSetUp(", "void BulletTracer::OnEnabledChanged()",
+        "void BulletTracer::ProjectileSetUp(", "void BulletTracer::OnFrameUpdate(",
+        "void BulletTracer::OnEnabledChanged()",
         "void BulletTracer::UpdateDisabled()", "void BulletTracer::StopTracing()",
         "void BulletTracer::UpdateTraces(",
         "void BulletTracer::TrimTraces()", "void BulletTracer::DrawTraces(",
-        "void BulletTracer::DisableInfiniteAmmo()", "void BulletTracer::RemoveCrippleBox()"))
+        "void BulletTracer::SetInfiniteAmmo()", "void BulletTracer::DisableInfiniteAmmo()",
+        "void BulletTracer::RemoveCrippleBox()",
+        "DEFINE_PLUGIN_DETOUR(BulletTracer, void, OnClearScene,"))
     harness = (ROOT / "tests/regression.cpp.in").read_text(encoding="utf-8")
     harness = harness.replace("// PRODUCTION_CONSTANTS", constants)
     harness = harness.replace("// PRODUCTION_TYPES", definitions)
@@ -61,8 +74,9 @@ def main():
         cpp = Path(directory) / "regression.cpp"
         binary = Path(directory) / ("regression.exe" if os.name == "nt" else "regression")
         cpp.write_text(harness, encoding="utf-8")
-        subprocess.run(compile_command(cpp, binary), check=True)
-        subprocess.run([str(binary)], check=True)
+        # A test that deadlocks must fail, not hang the run.
+        subprocess.run(compile_command(cpp, binary), check=True, timeout=600)
+        subprocess.run([str(binary)], check=True, timeout=120)
 
 
 if __name__ == "__main__":
