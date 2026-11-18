@@ -59,13 +59,17 @@ Before release, build the DLL against ZHMModSDK 4.2.1 on Windows and check in HI
 7. Pause/resume through FreeCam during flight. The trace should resume without a false landing or extra segment.
 8. Check normal bullets with Trace all shots both off and on, and check both depth-rendering modes.
 9. With the SDK's Player mod loaded, turn its super accuracy on and repeat 4 and 5: both mods keep working.
-10. Turn infinite ammo on in BulletTracer first, then in the Player mod, in that order: BulletTracer's checkbox
-    shows the game's state, so with the Player mod's already on it is drawn ticked and a click would untick it
-    instead of giving BulletTracer an override of its own. Then untick **Enabled** in BulletTracer's window:
-    ammo must stay infinite, because the Player mod's override is not BulletTracer's to remove. Repeat from
-    the start (BulletTracer first, then the Player mod), unloading BulletTracer through the SDK Mods list
-    instead. The tests cover this only against a model of the game's rule (ammo is recomputed from the boxes
-    still active), not against the game.
-    Afterwards, unticking the Player mod's own infinite ammo is expected to leave the ammo infinite: that mod
-    deletes its box without deactivating it. Unticking BulletTracer's **Infinite ammo** resets it; this is not
-    a BulletTracer failure.
+10. Another mod's infinite ammo is left alone, with the SDK's Player mod. BulletTracer's **Infinite ammo**
+    checkbox shows the game's state: when the ammo is already infinite it is drawn ticked, and a click unticks
+    it instead of giving BulletTracer an override of its own. So the order below matters. The tests cover this
+    only against a model of the game's rule (ammo is recomputed from the boxes still active), not against the
+    game.
+    1. Start with normal ammo: both mods' infinite-ammo checkboxes drawn unticked, BulletTracer **Enabled**.
+    2. Tick BulletTracer's **Infinite ammo**, then the Player mod's. Untick **Enabled** in BulletTracer's
+       window: the ammo must stay infinite.
+    3. Back to normal: tick **Enabled** again, then untick the Player mod's infinite ammo. The ammo is expected
+       to stay infinite, because that mod deletes its box without deactivating it; this is not a BulletTracer
+       failure. Untick BulletTracer's **Infinite ammo**, drawn ticked because it shows the game's state: the
+       ammo is normal again.
+    4. Tick BulletTracer's **Infinite ammo**, then the Player mod's, again. Unload BulletTracer through the SDK
+       Mods list: the ammo must stay infinite. Load BulletTracer again and go back to normal as in 3.
