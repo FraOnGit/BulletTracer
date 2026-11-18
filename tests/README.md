@@ -65,11 +65,15 @@ Before release, build the DLL against ZHMModSDK 4.2.1 on Windows and check in HI
     only against a model of the game's rule (ammo is recomputed from the boxes still active), not against the
     game.
     1. Start with normal ammo: both mods' infinite-ammo checkboxes drawn unticked, BulletTracer **Enabled**.
-    2. Tick BulletTracer's **Infinite ammo**, then the Player mod's. Untick **Enabled** in BulletTracer's
-       window: the ammo must stay infinite.
+    2. Tick BulletTracer's **Infinite ammo** and fire past a full magazine: the ammo must already be infinite
+       and the checkbox still ticked (if not, BulletTracer's own override failed and the rest of the step tests
+       nothing). Then tick the Player mod's. Untick **Enabled** in BulletTracer's window: the ammo must stay
+       infinite.
     3. Back to normal: tick **Enabled** again, then untick the Player mod's infinite ammo. The ammo is expected
        to stay infinite, because that mod deletes its box without deactivating it; this is not a BulletTracer
        failure. Untick BulletTracer's **Infinite ammo**, drawn ticked because it shows the game's state: the
        ammo is normal again.
-    4. Tick BulletTracer's **Infinite ammo**, then the Player mod's, again. Unload BulletTracer through the SDK
-       Mods list: the ammo must stay infinite. Load BulletTracer again and go back to normal as in 3.
+    4. Tick BulletTracer's **Infinite ammo** again and check, as in 2, that it alone makes the ammo infinite;
+       then tick the Player mod's. Unload BulletTracer through the SDK Mods list: the ammo must stay infinite.
+       Load BulletTracer again and open its window: **Enabled** is already ticked, as it was saved. Go back to
+       normal as in 3, without touching **Enabled**.
