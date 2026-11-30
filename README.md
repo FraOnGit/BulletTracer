@@ -18,7 +18,7 @@ at long range.
 
 ## Requirements
 
-- HITMAN World of Assassination (tested on version 3.290.1, Steam). Older game versions need Bullet Tracer 1.0.1.
+- HITMAN World of Assassination (tested on version 3.300.0, Steam). Version 3.290.1 needs Bullet Tracer 1.0.2; older game versions need Bullet Tracer 1.0.1.
 - [ZHMModSDK](https://github.com/OrfeasZ/ZHMModSDK/releases) 4.2.1.
 
 ## Install

@@ -25,20 +25,22 @@
 namespace {
 constexpr const char* kVersion = "1.0.3";
 
-// Addresses as Ghidra saw them; Windows loads the game elsewhere, so they are shifted at runtime.
+// Addresses for game 3.300.0.0, as Ghidra sees them; Windows loads the game elsewhere, so they are
+// shifted at runtime.
 constexpr uintptr_t kGhidraImageBase = 0x140000000;
 
 // ZHM5Projectile: the interface whose slot 25 sets a new shot up, and the method that is there.
-constexpr uintptr_t kProjectileVTable = 0x141e3adc0;
+constexpr uintptr_t kProjectileVTable = 0x141e40280;
 constexpr int kSetUpSlot = 25;
-constexpr uintptr_t kSetUpFunction = 0x1406e3ba0;
+constexpr uintptr_t kSetUpFunction = 0x1406d9b00;
 
 // Where the projectile is now, measured in flight: +0xf8 of that interface (+0xe4, the translation of
 // its starting matrix at +0xc0, stays where the shot left the gun).
 constexpr size_t kPositionOffset = 0xf8;
 
-// The ammo the shot was fired with, an eAmmoType, at +0xc of that interface. Read in Ghidra, game 3.290.1:
-// the weapon's firing code (0x140711cb0) asks the weapon for its ammo type (IFirearm slot 30, GetAmmoType)
+// The ammo the shot was fired with, an eAmmoType, at +0xc of that interface. Read in Ghidra, game
+// 3.290.1 (the same code in 3.300.0):
+// the weapon's firing code (0x140708510) asks the weapon for its ammo type (IFirearm slot 30, GetAmmoType)
 // and hands it to the set-up at +0x64 of the parameters; the set-up copies it here, and the projectile's
 // own slot 28 just returns it.
 constexpr size_t kAmmoTypeOffset = 0xc;
@@ -452,7 +454,7 @@ void BulletTracer::DrawTraces(IRenderer* p_Renderer) {
 
 // Infinite ammo is a cripple box with limited ammo turned off, as the Player mod makes it. The game keeps
 // its cripple boxes on a list and recomputes 47's abilities from that list only when a box is activated or
-// deactivated (Ghidra: ZHM5CrippleBox slots 6 and 7, recompute at 0x1403ffce0). A box's destructor just
+// deactivated (Ghidra: ZHM5CrippleBox slots 6 and 7, recompute at 0x1403bebf0). A box's destructor just
 // takes it off the list, so a box deleted without Deactivate first, by hand or by the level ending, leaves
 // the ammo infinite until the game is closed: that is why the box is always deactivated here before it goes.
 void BulletTracer::SetInfiniteAmmo() {

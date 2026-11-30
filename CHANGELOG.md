@@ -2,6 +2,9 @@
 
 ## 1.0.3
 
+- Works with the game update 3.300.0 (ZHMModSDK still 4.2.1). The update moved the game code the mod hooks, so
+  1.0.2 stayed off ("Not active") on the new version.
+
 - Fixed: a bullet fired at a wall right in front of the gun was counted and drawn as a dart. Darts are now
   recognized by the ammo type the game stores in each projectile (tranquilizer, emetic and cure darts), no longer
   by measured speed: a bullet stopped within one frame travels as little as a dart does. A dart that hits
