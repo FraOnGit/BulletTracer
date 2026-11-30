@@ -1,10 +1,13 @@
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <iostream>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 struct SVector3 {
@@ -15,9 +18,21 @@ constexpr uintptr_t kProjectileVTable = 123;
 constexpr int kUpdatePriority = 1;
 // PRODUCTION_CONSTANTS
 
+// The game's numbers for the ammo types the tests use (Glacier/Enums.h).
+enum class eAmmoType : int32_t {
+    eAmmoGun = 0,
+    eAmmoSniper = 5,
+    eAmmoDartTranquilizer = 11,
+    eAmmoDartEmetic = 12,
+    eAmmoDartCure = 13,
+    eAmmoShotgunBeanbag = 14,
+    eUnknownAmmoType = 17,
+};
+
 struct Projectile {
     uintptr_t VTable = kProjectileVTable;
     float X = 0.f;
+    eAmmoType Ammo = eAmmoType::eUnknownAmmoType;
 };
 bool ReadPosition(const void* pointer, uintptr_t vtable, float out[3]) {
     const auto* projectile = static_cast<const Projectile*>(pointer);
@@ -26,18 +41,83 @@ bool ReadPosition(const void* pointer, uintptr_t vtable, float out[3]) {
     out[1] = out[2] = 0.f;
     return std::isfinite(out[0]);
 }
+eAmmoType ReadAmmoType(const void* pointer) {
+    return static_cast<const Projectile*>(pointer)->Ammo;
+}
+
+// The game's own set-up: like the real one, it is what writes the ammo type into the projectile.
+struct SetUpParams {
+    eAmmoType Ammo;
+    float X;
+};
+int setUps = 0;
+void OriginalSetUp(void* pointer, void* params) {
+    auto* projectile = static_cast<Projectile*>(pointer);
+    const auto* setUp = static_cast<const SetUpParams*>(params);
+    projectile->Ammo = setUp->Ammo;
+    projectile->X = setUp->X;
+    ++setUps;
+}
+using SetUpFn = void (*)(void*, void*);
+SetUpFn g_Original = &OriginalSetUp;
 
 std::vector<std::string> events;
-struct ZHM5CrippleBox {
-    void Deactivate(int) { events.push_back("deactivate"); }
+
+// 47, and the SDK's way to him. Two separate things can be missing: 47 himself (hitmanExists), and a scene
+// to make a box in (levelLoaded).
+struct ZHitman5 {
+    bool Infinite = false;
+    bool IsInfiniteAmmoEnabled() const { return Infinite; }
 };
+struct HitmanRef {
+    ZHitman5* m_pInterfaceRef = nullptr;
+    explicit operator bool() const { return m_pInterfaceRef != nullptr; }
+};
+ZHitman5 hitman;
+bool hitmanExists = true;
+bool levelLoaded = true;
+struct Sdk {
+    HitmanRef GetLocalPlayer() { return {hitmanExists ? &hitman : nullptr}; }
+} sdk;
+Sdk* SDK() { return &sdk; }
+
+// The game's cripple boxes, as the real ones behave: activating and deactivating a box puts it on or takes
+// it off the game's list and recomputes 47's ammo from the boxes on the list (limited unless a box says
+// otherwise); deleting a box only takes it off the list, and 47 keeps whatever he had.
+struct ZHM5CrippleBox;
+std::vector<ZHM5CrippleBox*> activeBoxes;
+void Recompute();
+void Unlist(ZHM5CrippleBox* box) {
+    activeBoxes.erase(std::remove(activeBoxes.begin(), activeBoxes.end(), box), activeBoxes.end());
+}
+struct ZHM5CrippleBox {
+    bool m_bActivateOnStart = false;
+    bool m_bLimitedAmmo = true;
+    HitmanRef m_rHitmanCharacter;
+    void Activate(int) { events.push_back("activate"); activeBoxes.push_back(this); Recompute(); }
+    void Deactivate(int) { events.push_back("deactivate"); Unlist(this); Recompute(); }
+};
+void Recompute() {
+    hitman.Infinite = std::any_of(activeBoxes.begin(), activeBoxes.end(),
+                                  [](const ZHM5CrippleBox* box) { return !box->m_bLimitedAmmo; });
+}
 struct ZEntityRef {
     bool Exists = false;
     ZHM5CrippleBox* Interface = nullptr;
     explicit operator bool() const { return Exists; }
     template<class T> T* QueryInterface() const { return Interface; }
 };
-struct SGameUpdateEvent {};
+struct GameTime {
+    double Seconds = 0.;
+    double ToSeconds() const { return Seconds; }
+};
+struct SGameUpdateEvent {
+    GameTime m_GameTimeDelta;
+};
+struct ZEntitySceneContext {};
+struct HookAction { static int Continue() { return 0; } };
+template<class T> struct HookResult { explicit HookResult(int) {} };
+#define DEFINE_PLUGIN_DETOUR(Class, Return, Name, ...) HookResult<Return> Class::Name(__VA_ARGS__)
 enum class EUpdateMode { eUpdatePlayMode };
 template<class T, class Signature> struct ZMemberDelegate {
     ZMemberDelegate(T*, void (T::*)(const SGameUpdateEvent&)) {}
@@ -52,24 +132,49 @@ namespace Globals {
 }
 namespace Functions {
     struct DeleteEntity {
-        void Call(void*, ZEntityRef, ZEntityRef) { events.push_back("delete"); }
+        void Call(void*, ZEntityRef entity, ZEntityRef) { events.push_back("delete"); Unlist(entity.Interface); }
     } deleteEntity;
     auto* ZEntityManager_DeleteEntity = &deleteEntity;
 }
 
+struct SVector4 { SVector4(float, float, float, float) {} };
+struct IRenderer {
+    int Lines = 0;
+    void DrawLine3D(const SVector3&, const SVector3&, const SVector4&, const SVector4&) { ++Lines; }
+};
 class BulletTracer {
 public:
     // PRODUCTION_TYPES
     ~BulletTracer();
-    void Classify(Trace&, bool);
+    static void ProjectileSetUp(void*, void*);
+    void DrawTraces(IRenderer*);
     void UpdateTraces(float);
+    void UpdateDisabled();
+    void OnEnabledChanged();
+    void StopTracing();
     void TrimTraces();
+    void SetInfiniteAmmo();
+    void DisableInfiniteAmmo();
     void RemoveCrippleBox();
     void RemoveHook() {}
-    void OnFrameUpdate(const SGameUpdateEvent&) {}
+    void OnFrameUpdate(const SGameUpdateEvent&);
+    HookResult<void> OnClearScene(ZEntitySceneContext*, bool);
+    void SetSettingBool(const char*, const char*, bool value) { m_SavedEnabled = value; }
+    // The game makes the entity; a box needs a level to be made in.
+    bool CreateCrippleBox() {
+        if (!levelLoaded) return false;
+        events.push_back("create");
+        m_Box = ZHM5CrippleBox{};
+        m_CrippleBoxEntity = {true, &m_Box};
+        return true;
+    }
+    ZHM5CrippleBox m_Box;
+    bool m_Enabled = true, m_AllShots = false, m_InfiniteAmmo = false, m_SavedEnabled = true;
+    bool m_HitmanInfiniteAmmo = false;
+    float m_Color[4] = {};
     uintptr_t m_ModuleDelta = 0;
-    std::mutex m_Mutex;
-    std::vector<void*> m_NewProjectiles;
+    std::mutex m_Mutex, m_AmmoMutex;
+    std::vector<NewProjectile> m_NewProjectiles;
     std::vector<Trace> m_Traces;
     int m_DartsSeen = 0;
     int m_BulletsSeen = 0;
@@ -82,26 +187,62 @@ void Require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
 }
 constexpr float dt = 1.f / 60.f;
-void Start(BulletTracer& tracer, Projectile& projectile) {
-    tracer.m_NewProjectiles.push_back(&projectile);
+const std::vector<std::string> removedOnce{"deactivate", "delete"};
+
+// A shot as the game makes it: through the mod's hook, which calls the game's set-up.
+void Launch(BulletTracer& tracer, Projectile& projectile, eAmmoType ammo, float x = 0.f) {
+    g_Instance = &tracer;
+    SetUpParams params{ammo, x};
+    BulletTracer::ProjectileSetUp(&projectile, &params);
+}
+void Start(BulletTracer& tracer, Projectile& projectile, eAmmoType ammo = eAmmoType::eAmmoDartTranquilizer) {
+    Launch(tracer, projectile, ammo);
     tracer.UpdateTraces(dt);
+}
+int Lines(BulletTracer& tracer) {
+    IRenderer renderer;
+    tracer.DrawTraces(&renderer);
+    return renderer.Lines;
+}
+void Frame(BulletTracer& tracer, float seconds = dt) {
+    SGameUpdateEvent update;
+    update.m_GameTimeDelta.Seconds = seconds;
+    tracer.OnFrameUpdate(update);
+}
+// The user ticks or unticks "Infinite ammo" in the window.
+void TickInfiniteAmmo(BulletTracer& tracer, bool on) {
+    tracer.m_InfiniteAmmo = on;
+    tracer.SetInfiniteAmmo();
+}
+using Events = std::vector<std::string>;
+// True if `operation` waits while another thread holds the box's mutex, and goes through once it is free.
+template<class Operation> bool WaitsForTheBox(BulletTracer& tracer, Operation operation) {
+    const auto before = events;
+    tracer.m_AmmoMutex.lock();
+    std::thread other(operation);
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    const bool waited = events == before;
+    tracer.m_AmmoMutex.unlock();
+    other.join();
+    return waited && events != before;
 }
 
 int main() {
     int failed = 0;
     auto test = [&](const char* name, auto run) {
+        events.clear(); activeBoxes.clear(); hitman = {}; hitmanExists = true; levelLoaded = true;
         try { run(); std::cout << "PASS " << name << '\n'; }
         catch (const std::exception& error) {
             ++failed;
             std::cout << "FAIL " << name << ": " << error.what() << '\n';
         }
+        g_Instance = nullptr;
     };
     test("unload deactivates before deleting the owned ammo box", [] {
         ZHM5CrippleBox box;
         events.clear();
         { BulletTracer tracer; tracer.m_CrippleBoxEntity = {true, &box}; }
-        Require(events == std::vector<std::string>{"deactivate", "delete"},
-                "owned entity was not deactivated and deleted in order");
+        Require(events == removedOnce, "owned entity was not deactivated and deleted in order");
     });
     test("unload without an ammo box does not delete an entity", [] {
         events.clear();
@@ -111,37 +252,53 @@ int main() {
     test("cleanup is safe when repeated", [] {
         ZHM5CrippleBox box;
         events.clear();
-        { BulletTracer tracer; tracer.m_CrippleBoxEntity = {true, &box};
-          tracer.RemoveCrippleBox(); tracer.RemoveCrippleBox(); }
-        Require(events == std::vector<std::string>{"deactivate", "delete"},
-                "entity cleaned up more than once");
+        { BulletTracer tracer; tracer.m_CrippleBoxEntity = {true, &box}; tracer.m_InfiniteAmmo = true;
+          tracer.DisableInfiniteAmmo(); tracer.DisableInfiniteAmmo();
+          Require(!tracer.m_InfiniteAmmo && !tracer.m_CrippleBoxEntity, "override still recorded"); }
+        Require(events == removedOnce, "entity cleaned up more than once");
     });
-    test("moving darts and bullets retain their classification", [] {
-        for (float speed : {48.f, 500.f}) {
+    test("the hook calls the game's set-up and reads the ammo it stored", [] {
+        BulletTracer tracer; Projectile projectile;
+        projectile.Ammo = eAmmoType::eAmmoGun; // Left by an earlier shot from the same projectile.
+        const int before = setUps;
+        Launch(tracer, projectile, eAmmoType::eAmmoDartEmetic, 3.f);
+        Require(setUps == before + 1, "game set-up not called exactly once");
+        Require(tracer.m_NewProjectiles.size() == 1 && tracer.m_NewProjectiles[0].Projectile == &projectile,
+                "shot not queued");
+        Require(tracer.m_NewProjectiles[0].Kind == BulletTracer::EKind::Dart, "ammo read before the set-up wrote it");
+        tracer.UpdateTraces(dt);
+        Require(tracer.m_Traces[0].Points.front().x == 3.f, "trace does not start where the shot was set up");
+    });
+    test("speed does not decide: a slow bullet is a bullet, a fast dart is a dart", [] {
+        for (auto ammo : {eAmmoType::eAmmoGun, eAmmoType::eAmmoDartTranquilizer}) {
+            const bool dart = ammo == eAmmoType::eAmmoDartTranquilizer;
+            const float speed = dart ? 500.f : 48.f;
             BulletTracer tracer; Projectile projectile;
-            Start(tracer, projectile);
+            Start(tracer, projectile, ammo);
             for (int i = 0; i < 10; ++i) {
                 projectile.X += speed * dt; tracer.UpdateTraces(dt);
             }
-            auto expected = speed == 48.f ? BulletTracer::EKind::Dart : BulletTracer::EKind::Bullet;
-            Require(tracer.m_Traces[0].Kind == expected, "incorrect speed classification");
-            Require(tracer.m_DartsSeen + tracer.m_BulletsSeen == 1, "shot counted more than once");
+            auto expected = dart ? BulletTracer::EKind::Dart : BulletTracer::EKind::Bullet;
+            Require(tracer.m_Traces[0].Kind == expected, "classification followed speed, not ammo");
+            Require(tracer.m_DartsSeen == (dart ? 1 : 0) && tracer.m_BulletsSeen == (dart ? 0 : 1),
+                    "shot counted wrongly or more than once");
         }
     });
-    test("stationary impact time does not turn a dart into a bullet", [] {
+    test("a dart that lands stays a dart and its trace ends", [] {
         BulletTracer tracer; Projectile projectile;
         Start(tracer, projectile);
         projectile.X = 48.f * dt; tracer.UpdateTraces(dt);
         for (int i = 0; i < 40; ++i) tracer.UpdateTraces(dt);
         Require(tracer.m_Traces[0].Kind == BulletTracer::EKind::Dart, "short dart hidden as bullet");
         Require(!tracer.m_Traces[0].Flying, "landed trace did not finish");
+        Require(tracer.m_DartsSeen == 1 && tracer.m_BulletsSeen == 0, "landing changed the count");
     });
-    test("invalidation time does not lower the sampled dart speed", [] {
+    test("invalidation preserves the launch classification", [] {
         BulletTracer tracer; Projectile projectile;
         Start(tracer, projectile);
         projectile.X = 48.f * dt; tracer.UpdateTraces(dt);
         projectile.VTable = 0; tracer.UpdateTraces(0.2f);
-        Require(tracer.m_Traces[0].Kind == BulletTracer::EKind::Dart, "invalidation diluted speed");
+        Require(tracer.m_Traces[0].Kind == BulletTracer::EKind::Dart, "invalidation changed classification");
         Require(!tracer.m_Traces[0].Flying, "invalid projectile still tracked");
     });
     test("reuse never appends the next shot to the previous trajectory", [] {
@@ -150,15 +307,28 @@ int main() {
             Start(tracer, projectile);
             projectile.X = 48.f * dt; tracer.UpdateTraces(dt);
             const auto oldPoints = tracer.m_Traces[0].Points.size();
-            projectile.X = 20.f;
-            tracer.m_NewProjectiles.push_back(&projectile); tracer.UpdateTraces(delta);
+            Launch(tracer, projectile, eAmmoType::eAmmoGun, 20.f); tracer.UpdateTraces(delta);
             Require(tracer.m_Traces.size() == 2, "new shot missing");
             Require(tracer.m_Traces[0].Points.size() == oldPoints, "spurious segment appended");
             Require(tracer.m_Traces[0].Kind == BulletTracer::EKind::Dart, "reuse changed old classification");
             Require(!tracer.m_Traces[0].Flying, "old shot still flying");
+            Require(tracer.m_Traces[1].Kind == BulletTracer::EKind::Bullet &&
+                    tracer.m_DartsSeen == 1 && tracer.m_BulletsSeen == 1, "reused address kept stale ammo");
             Require(tracer.m_Traces[1].Points.front().x == 20.f && tracer.m_Traces[1].Age == 0.f,
                     "new shot did not start at its own position and age");
         }
+    });
+    test("a projectile set up twice before one frame update keeps both classifications", [] {
+        BulletTracer tracer; Projectile projectile;
+        Launch(tracer, projectile, eAmmoType::eAmmoDartCure);
+        Launch(tracer, projectile, eAmmoType::eAmmoSniper);
+        tracer.UpdateTraces(dt);
+        Require(tracer.m_Traces.size() == 2, "a shot was lost");
+        Require(tracer.m_Traces[0].Kind == BulletTracer::EKind::Dart && !tracer.m_Traces[0].Flying,
+                "first shot took the second shot's ammo or kept flying");
+        Require(tracer.m_Traces[1].Kind == BulletTracer::EKind::Bullet && tracer.m_Traces[1].Flying,
+                "second shot misclassified");
+        Require(tracer.m_DartsSeen == 1 && tracer.m_BulletsSeen == 1, "counters do not match the shots");
     });
     test("paused frames do not age or end an in-flight trace", [] {
         BulletTracer tracer; Projectile projectile;
@@ -166,12 +336,47 @@ int main() {
         for (int i = 0; i < 100; ++i) tracer.UpdateTraces(0.f);
         Require(tracer.m_Traces[0].Age == 0.f && tracer.m_Traces[0].Flying, "pause ended flight");
     });
-    test("unmeasurable shots finish without inventing a dart", [] {
+    test("a shot that never moves is still classified by its ammo", [] {
+        for (auto ammo : {eAmmoType::eAmmoDartTranquilizer, eAmmoType::eAmmoDartEmetic, eAmmoType::eAmmoDartCure,
+                          eAmmoType::eUnknownAmmoType}) {
+            const bool dart = ammo != eAmmoType::eUnknownAmmoType;
+            BulletTracer tracer; Projectile projectile;
+            Start(tracer, projectile, ammo);
+            for (int i = 0; i < 40; ++i) tracer.UpdateTraces(dt);
+            Require(tracer.m_DartsSeen == (dart ? 1 : 0) && tracer.m_BulletsSeen == (dart ? 0 : 1),
+                    "immediate impact misclassified");
+            Require(!tracer.m_Traces[0].Flying, "stationary trace never ended");
+        }
+    });
+    test("only the three dart ammo types are darts", [] {
+        for (int32_t value = -2; value <= 64; ++value) {
+            const bool dart = value >= 11 && value <= 13;
+            BulletTracer tracer; Projectile projectile;
+            Start(tracer, projectile, static_cast<eAmmoType>(value));
+            Require(tracer.m_DartsSeen == (dart ? 1 : 0) && tracer.m_BulletsSeen == (dart ? 0 : 1),
+                    "ammo value classified wrongly");
+        }
+    });
+    test("wall-stopped bullets stay out of darts-only rendering", [] {
+        // Half a metre in one frame, then nothing: 30 m/s as sampled, a dart's speed.
         BulletTracer tracer; Projectile projectile;
-        Start(tracer, projectile);
+        Start(tracer, projectile, eAmmoType::eAmmoGun);
+        projectile.X = 0.5f; tracer.UpdateTraces(dt);
         for (int i = 0; i < 40; ++i) tracer.UpdateTraces(dt);
-        Require(tracer.m_Traces[0].Kind == BulletTracer::EKind::Bullet, "stationary point classified as dart");
-        Require(!tracer.m_Traces[0].Flying, "stationary trace never ended");
+        Require(tracer.m_DartsSeen == 0 && tracer.m_BulletsSeen == 1, "near-wall bullet counted as dart");
+        Require(Lines(tracer) == 0, "bullet shown in darts-only mode");
+        tracer.m_AllShots = true;
+        Require(Lines(tracer) == 1, "all-shots mode hid bullet");
+    });
+    test("identical short trajectories are distinguished by launch ammo", [] {
+        for (auto ammo : {eAmmoType::eAmmoGun, eAmmoType::eAmmoDartEmetic}) {
+            BulletTracer tracer; Projectile projectile;
+            Start(tracer, projectile, ammo);
+            projectile.X = 0.5f; tracer.UpdateTraces(dt);
+            for (int i = 0; i < 40; ++i) tracer.UpdateTraces(dt);
+            Require(Lines(tracer) == (ammo == eAmmoType::eAmmoDartEmetic ? 1 : 0),
+                    "ambiguous displacement overrode ammo metadata");
+        }
     });
     test("history keeps newest shots and prefers completed traces", [] {
         BulletTracer tracer;
@@ -192,7 +397,7 @@ int main() {
         tracer.m_Traces[1].Flying = false;
         tracer.TrimTraces();
         Require(tracer.m_Traces.size() == 3, "exact point budget should fit");
-        tracer.m_Traces[2].Points.emplace_back(1, 0, 0);
+        tracer.m_Traces[2].Points.emplace_back(1.f, 0.f, 0.f);
         tracer.TrimTraces();
         Require(tracer.m_Traces.size() == 2 && tracer.m_Traces[0].Points.size() == 60000,
                 "point budget did not prefer completed history");
@@ -209,14 +414,220 @@ int main() {
         Require(tracer.m_Traces.empty(), "oversized active trace survived");
         tracer.TrimTraces();
     });
-    test("paused projectile bursts enforce history limit", [] {
+    test("paused projectile bursts enforce history limit and count every shot", [] {
         BulletTracer tracer;
         std::vector<Projectile> projectiles(kMaxTraces + 20);
-        for (auto& projectile : projectiles) tracer.m_NewProjectiles.push_back(&projectile);
+        for (auto& projectile : projectiles) Launch(tracer, projectile, eAmmoType::eAmmoGun);
         tracer.UpdateTraces(0.f);
         Require(tracer.m_Traces.size() == kMaxTraces, "burst exceeded limit");
         Require(tracer.m_Traces.front().Projectile == &projectiles[20], "newest shots not retained");
         Require(tracer.m_NewProjectiles.empty(), "pending shots not drained");
+        Require(tracer.m_BulletsSeen == int(kMaxTraces + 20) && tracer.m_DartsSeen == 0,
+                "evicted shots were not counted");
+    });
+    test("with the mod disabled the hook queues nothing but the game still sets the shot up", [] {
+        BulletTracer tracer; Projectile projectile;
+        tracer.m_Enabled = false;
+        const int before = setUps;
+        Launch(tracer, projectile, eAmmoType::eAmmoDartTranquilizer);
+        Require(setUps == before + 1 && projectile.Ammo == eAmmoType::eAmmoDartTranquilizer,
+                "game set-up skipped while disabled");
+        Require(tracer.m_NewProjectiles.empty(), "disabled mod queued a shot");
+    });
+    test("unticking Enabled removes the owned ammo box at once, in order", [] {
+        ZHM5CrippleBox box;
+        events.clear();
+        BulletTracer tracer;
+        tracer.m_CrippleBoxEntity = {true, &box}; tracer.m_InfiniteAmmo = true;
+        tracer.m_Enabled = false; tracer.OnEnabledChanged();
+        Require(events == removedOnce, "box not deactivated and deleted in order");
+        Require(!tracer.m_InfiniteAmmo && !tracer.m_CrippleBoxEntity, "override still recorded");
+        Require(!tracer.m_SavedEnabled, "setting not saved");
+    });
+    test("disabled frames repeat harmlessly and drop pending shots", [] {
+        ZHM5CrippleBox box;
+        events.clear();
+        BulletTracer tracer; Projectile projectile;
+        tracer.m_CrippleBoxEntity = {true, &box}; tracer.m_InfiniteAmmo = true;
+        Launch(tracer, projectile, eAmmoType::eAmmoDartTranquilizer); // Queued just before the tick came off.
+        tracer.m_Enabled = false; tracer.OnEnabledChanged();
+        for (int i = 0; i < 100; ++i) tracer.UpdateDisabled();
+        Require(events == removedOnce, "entity operations repeated on disabled frames");
+        Require(tracer.m_NewProjectiles.empty() && tracer.m_Traces.empty(), "pending shot survived");
+        Require(tracer.m_DartsSeen == 0 && tracer.m_BulletsSeen == 0, "dropped shot was counted");
+    });
+    test("a disabled frame removes a box the window did not", [] {
+        ZHM5CrippleBox box;
+        events.clear();
+        BulletTracer tracer;
+        tracer.m_CrippleBoxEntity = {true, &box}; tracer.m_InfiniteAmmo = true;
+        tracer.m_Enabled = false;
+        tracer.UpdateDisabled(); tracer.UpdateDisabled();
+        Require(events == removedOnce, "defensive cleanup missing or repeated");
+        Require(!tracer.m_InfiniteAmmo && !tracer.m_CrippleBoxEntity, "override still recorded");
+    });
+    test("a disabled frame never waits for a window that is busy with the box", [] {
+        ZHM5CrippleBox box;
+        events.clear();
+        BulletTracer tracer; Projectile projectile;
+        Start(tracer, projectile);
+        tracer.m_CrippleBoxEntity = {true, &box}; tracer.m_InfiniteAmmo = true;
+        tracer.m_Enabled = false;
+        std::mutex gate; std::condition_variable changed; bool held = false, release = false;
+        std::thread window([&] {
+            std::scoped_lock ammo(tracer.m_AmmoMutex);
+            std::unique_lock lock(gate);
+            held = true; changed.notify_all();
+            changed.wait(lock, [&] { return release; });
+        });
+        { std::unique_lock lock(gate); changed.wait(lock, [&] { return held; }); }
+        tracer.UpdateDisabled();
+        const bool untouched = events.empty() && static_cast<bool>(tracer.m_CrippleBoxEntity);
+        const bool tracesEnded = !tracer.m_Traces[0].Flying;
+        { std::scoped_lock lock(gate); release = true; }
+        changed.notify_all(); window.join();
+        Require(untouched, "frame update touched the box while the window held it");
+        Require(tracesEnded, "tracing clean-up skipped with the box busy");
+        tracer.UpdateDisabled();
+        Require(events == removedOnce, "box not removed on the next disabled frame");
+    });
+    test("re-enabling does not restore the ammo override", [] {
+        ZHM5CrippleBox box;
+        events.clear();
+        BulletTracer tracer;
+        tracer.m_CrippleBoxEntity = {true, &box}; tracer.m_InfiniteAmmo = true;
+        tracer.m_Enabled = false; tracer.OnEnabledChanged();
+        tracer.UpdateDisabled();
+        tracer.m_Enabled = true; tracer.OnEnabledChanged();
+        tracer.UpdateTraces(dt);
+        Require(events == removedOnce, "re-enabling touched an ammo entity");
+        Require(!tracer.m_InfiniteAmmo && !tracer.m_CrippleBoxEntity, "override came back");
+        Require(tracer.m_SavedEnabled, "setting not saved");
+    });
+    test("a shot in the air when the mod is disabled never resumes onto a later shot", [] {
+        // With a disabled frame in between, and with the tick put back before any frame has run.
+        for (bool frame : {true, false}) {
+            BulletTracer tracer; Projectile projectile;
+            Start(tracer, projectile);
+            projectile.X = 48.f * dt; tracer.UpdateTraces(dt);
+            const auto points = tracer.m_Traces[0].Points.size();
+            tracer.m_Enabled = false; tracer.OnEnabledChanged();
+            if (frame) tracer.UpdateDisabled();
+            Launch(tracer, projectile, eAmmoType::eAmmoGun, 20.f); // Not seen: the mod is off.
+            tracer.m_Enabled = true; tracer.OnEnabledChanged();
+            projectile.X = 21.f; tracer.UpdateTraces(dt);
+            Require(tracer.m_Traces.size() == 1 && !tracer.m_Traces[0].Flying, "old trace still followed");
+            Require(tracer.m_Traces[0].Points.size() == points, "old line jumped to an unseen shot");
+            Require(tracer.m_Traces[0].Kind == BulletTracer::EKind::Dart, "disabling changed the classification");
+        }
+    });
+    test("ticking Infinite ammo makes one active box; unticking deactivates it before deleting it", [] {
+        BulletTracer tracer;
+        TickInfiniteAmmo(tracer, true);
+        Require(events == Events{"create", "activate"}, "box not created and activated once");
+        Require(tracer.m_InfiniteAmmo && hitman.Infinite && !tracer.m_Box.m_bLimitedAmmo &&
+                tracer.m_Box.m_rHitmanCharacter.m_pInterfaceRef == &hitman, "ammo not made infinite for 47");
+        TickInfiniteAmmo(tracer, false);
+        Require(events == Events{"create", "activate", "deactivate", "delete"}, "box not removed in order");
+        Require(!hitman.Infinite && !tracer.m_CrippleBoxEntity && activeBoxes.empty(), "ammo still infinite");
+    });
+    test("with no scene to make a box in, the Infinite ammo tick goes back off", [] {
+        BulletTracer tracer;
+        levelLoaded = false;
+        TickInfiniteAmmo(tracer, true);
+        Require(!tracer.m_InfiniteAmmo && !tracer.m_CrippleBoxEntity && events.empty(), "tick stayed on with no box");
+        hitman.Infinite = true;
+        TickInfiniteAmmo(tracer, false);
+        Require(!tracer.m_CrippleBoxEntity && events.empty(), "untick made an entity with no scene");
+    });
+    test("with no 47 nothing reaches for him and no box is made", [] {
+        BulletTracer tracer;
+        hitmanExists = false; // A box could be made, but there is nobody to give the ammo to.
+        Frame(tracer);
+        Require(!tracer.m_HitmanInfiniteAmmo, "infinite ammo shown with no 47");
+        TickInfiniteAmmo(tracer, true);
+        Require(!tracer.m_InfiniteAmmo && !tracer.m_CrippleBoxEntity && events.empty(), "box made for nobody");
+        TickInfiniteAmmo(tracer, false);
+        tracer.m_Enabled = false; tracer.OnEnabledChanged();
+        Frame(tracer);
+        tracer.OnClearScene(nullptr, true);
+        Require(events.empty() && !tracer.m_HitmanInfiniteAmmo, "entity touched with no 47");
+    });
+    test("unticking resets ammo left infinite by a box deleted without Deactivate", [] {
+        BulletTracer tracer;
+        hitman.Infinite = true; // Nothing on the game's list any more, yet 47 kept the infinite ammo.
+        TickInfiniteAmmo(tracer, false);
+        Require(events == Events{"create", "activate", "deactivate", "delete"}, "no throwaway box switched on and off");
+        Require(!hitman.Infinite && !tracer.m_CrippleBoxEntity && !tracer.m_InfiniteAmmo, "ammo not back to normal");
+    });
+    test("unticking Enabled after a real tick brings the game's ammo back and re-enabling leaves it", [] {
+        BulletTracer tracer;
+        TickInfiniteAmmo(tracer, true);
+        tracer.m_Enabled = false; tracer.OnEnabledChanged();
+        Require(!hitman.Infinite && !tracer.m_InfiniteAmmo && activeBoxes.empty(), "ammo still infinite when disabled");
+        Frame(tracer); Frame(tracer);
+        tracer.m_Enabled = true; tracer.OnEnabledChanged();
+        Frame(tracer);
+        Require(!hitman.Infinite && !tracer.m_HitmanInfiniteAmmo, "override came back");
+        Require(events == Events{"create", "activate", "deactivate", "delete"}, "entity operations repeated");
+    });
+    test("disabling removes only the mod's own override", [] {
+        BulletTracer tracer;
+        ZHM5CrippleBox other; other.m_bLimitedAmmo = false; activeBoxes.push_back(&other); Recompute();
+        TickInfiniteAmmo(tracer, true);
+        tracer.m_Enabled = false; tracer.OnEnabledChanged();
+        Frame(tracer);
+        Require(activeBoxes == std::vector<ZHM5CrippleBox*>{&other}, "another mod's box was touched");
+        Require(hitman.Infinite && !tracer.m_InfiniteAmmo, "another mod's infinite ammo was taken away");
+        Frame(tracer);
+        Require(tracer.m_HitmanInfiniteAmmo, "the window no longer shows what the game says");
+    });
+    test("the frame update traces when enabled and cleans up when disabled", [] {
+        BulletTracer tracer; Projectile projectile;
+        Launch(tracer, projectile, eAmmoType::eAmmoDartTranquilizer);
+        Frame(tracer);
+        projectile.X = 48.f * dt; Frame(tracer);
+        Require(tracer.m_Traces.size() == 1 && tracer.m_Traces[0].Points.size() == 2 && tracer.m_DartsSeen == 1,
+                "enabled frame did not trace the shot");
+        TickInfiniteAmmo(tracer, true);
+        Launch(tracer, projectile, eAmmoType::eAmmoGun);
+        tracer.m_Enabled = false; // Without the window's own clean-up: the frame update must do all of it.
+        Frame(tracer);
+        Require(events == Events{"create", "activate", "deactivate", "delete"} && !hitman.Infinite,
+                "disabled frame left the ammo override");
+        Require(tracer.m_NewProjectiles.empty() && !tracer.m_Traces[0].Flying && tracer.m_BulletsSeen == 0,
+                "disabled frame left a shot pending or flying");
+    });
+    test("a paused frame update moves nothing", [] {
+        BulletTracer tracer; Projectile projectile;
+        Launch(tracer, projectile, eAmmoType::eAmmoDartTranquilizer);
+        Frame(tracer);
+        for (int i = 0; i < 100; ++i) Frame(tracer, 0.f);
+        Require(tracer.m_Traces[0].Flying && tracer.m_Traces[0].Age == 0.f, "game time passed while paused");
+    });
+    test("clearing the scene deactivates the box before it goes and forgets the old level", [] {
+        BulletTracer tracer; Projectile projectile;
+        TickInfiniteAmmo(tracer, true);
+        Start(tracer, projectile);
+        Launch(tracer, projectile, eAmmoType::eAmmoGun);
+        Frame(tracer, 0.f);
+        Require(tracer.m_HitmanInfiniteAmmo, "the window does not show the infinite ammo");
+        Launch(tracer, projectile, eAmmoType::eAmmoSniper); // Still waiting for a frame update at the change.
+        Require(tracer.m_Traces.size() == 2 && tracer.m_NewProjectiles.size() == 1, "test set-up is not as meant");
+        tracer.OnClearScene(nullptr, true);
+        Require(events == Events{"create", "activate", "deactivate", "delete"}, "box left to the scene");
+        Require(!hitman.Infinite && !tracer.m_InfiniteAmmo && !tracer.m_HitmanInfiniteAmmo, "ammo state kept");
+        Require(tracer.m_Traces.empty() && tracer.m_NewProjectiles.empty(), "old level's shots kept");
+    });
+    test("everything that touches the box waits for whoever holds it", [] {
+        BulletTracer tracer;
+        Require(WaitsForTheBox(tracer, [&] { TickInfiniteAmmo(tracer, true); }), "ticking did not wait");
+        Require(WaitsForTheBox(tracer, [&] { tracer.DisableInfiniteAmmo(); }), "disabling did not wait");
+        TickInfiniteAmmo(tracer, true);
+        Require(WaitsForTheBox(tracer, [&] { tracer.OnClearScene(nullptr, false); }), "scene clear did not wait");
+        TickInfiniteAmmo(tracer, true);
+        Require(WaitsForTheBox(tracer, [&] { TickInfiniteAmmo(tracer, false); }), "unticking did not wait");
+        Require(events.size() == 12 && !hitman.Infinite, "an operation was lost");
     });
     return failed ? 1 : 0;
 }

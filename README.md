@@ -12,13 +12,13 @@ at long range.
 - A line for every dart fired, retained until cleared or evicted by the history limits.
 - **Trace all shots including bullets**: off (default) draws only darts; on draws every shot the game fires as a projectile.
 - **Use depth rendering**: lines hidden behind walls (on) or always visible on top (off).
-- **Infinite ammo** toggle, to practice without reloading. Its override is removed when you untick it, unload the mod through the SDK Mods list, restart the mission or load a new level.
+- **Infinite ammo** toggle, to practice without reloading. Its override is removed when you untick it, untick **Enabled**, unload the mod through the SDK Mods list, restart the mission or load a new level. Only the mod's own override is removed: infinite ammo given by another mod is left alone.
 - Line color, a **Clear the lines** button, and an optional window that stays visible with the mod menu closed.
 - Works with FreeCam
 
 ## Requirements
 
-- HITMAN World of Assassination (tested on version 3.290.1, Steam). Older game versions need Bullet Tracer 1.0.1.
+- HITMAN World of Assassination (tested on version 3.300.0, Steam). Version 3.290.1 needs Bullet Tracer 1.0.2; older game versions need Bullet Tracer 1.0.1.
 - [ZHMModSDK](https://github.com/OrfeasZ/ZHMModSDK/releases) 4.2.1.
 
 ## Install
@@ -34,11 +34,13 @@ at long range.
 ## How it works
 
 Each shot in the game is a `ZHM5Projectile`. The mod swaps one method of that class (the one that sets a new shot
-up) for its own, which calls the original and only notes the projectile's address. From then on the mod reads the
-projectile's position every frame and adds it to the line, until the projectile stops moving.
+up) for its own, which calls the original and notes the projectile's address and its ammo type. From then on the
+mod reads the projectile's position every frame and adds it to the line, until the projectile stops moving.
 
-Darts and bullets are told apart by their average sampled speed during the first tenth of a second: between
-10 and 150 m/s it is a dart. Time spent stationary after landing is excluded from that speed calculation.
+Darts and bullets are told apart by ammo type. When a weapon fires, the game asks it for its ammo type and stores
+the answer in the projectile it sets up; the mod reads it from there. Tranquilizer, emetic and cure dart ammo
+are darts, everything else is another shot. How far or how fast the shot is seen to travel plays no part: a bullet
+stopped by a wall right in front of the gun moves as little in a frame as a dart does.
 
 ## Troubleshooting
 
@@ -61,9 +63,9 @@ The mod is built inside the ZHMModSDK source tree:
 
 ## Regression tests
 
-Run `python3 tests/run_tests.py` with Python 3 and a GCC/Clang-compatible C++17 compiler available as `c++`
-(or set `CXX`). These portable tests exercise the production tracing and cleanup methods with simulated game
-objects. They do not replace a Windows DLL build or in-game validation. See [tests/README.md](tests/README.md).
+Run `python3 tests/run_tests.py` with Python 3 and a C++17 compiler: GCC or Clang available as `c++` (or set
+`CXX`), or MSVC with `CXX=cl` from a Developer Command Prompt. These portable tests exercise the production
+tracing, classification and cleanup methods with simulated game objects. They do not replace a Windows DLL build or in-game validation. See [tests/README.md](tests/README.md).
 
 ## Credits
 

@@ -1,15 +1,22 @@
 # Changelog
 
-## Unreleased
+## 1.0.3
 
+- Works with the game update 3.300.0 (ZHMModSDK still 4.2.1). The update moved the game code the mod hooks, so
+  1.0.2 stayed off ("Not active") on the new version.
+
+- Fixed: a bullet fired at a wall right in front of the gun was counted and drawn as a dart. Darts are now
+  recognized by the ammo type the game stores in each projectile (tranquilizer, emetic and cure darts), no longer
+  by measured speed: a bullet stopped within one frame travels as little as a dart does. A dart that hits
+  something at once is still a dart.
+- Unticking **Enabled** now also removes the mod's infinite ammo, at once, and ticking it again does not bring it
+  back. The **Infinite ammo** checkbox is greyed out while the mod is not enabled.
+- A shot still in the air when the mod is disabled ends there, instead of being picked up again later.
 - Bound trace history to 500 shots and 100,000 points, evicting oldest completed traces first.
-
 - Remove the mod's infinite-ammo override when the mod is unloaded.
 - Finish an old trace before sampling a projectile that has been reused for another shot.
-- Exclude stationary and invalidation frames from measured flight speed, so short dart flights are not hidden
-  as other shots merely because classification happens after impact.
 - Add the SDK crosshair menu icon, clarify depth rendering, and rename the all-shots checkbox.
-- Add portable regression tests for tracing and ammo cleanup.
+- Add portable regression tests for tracing, classification and ammo cleanup; they also run with MSVC.
 
 ## 1.0.2
 

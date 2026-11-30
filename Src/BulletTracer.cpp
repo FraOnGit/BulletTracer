@@ -8,6 +8,7 @@
 
 #include <Windows.h>
 
+#include <Glacier/Enums.h>
 #include <Glacier/SExternalReferences.h>
 #include <Glacier/SGameUpdateEvent.h>
 #include <Glacier/ZEntityManager.h>
@@ -22,19 +23,27 @@
 #include <cmath>
 
 namespace {
-constexpr const char* kVersion = "1.0.2";
+constexpr const char* kVersion = "1.0.3";
 
-// Addresses as Ghidra saw them; Windows loads the game elsewhere, so they are shifted at runtime.
+// Addresses for game 3.300.0.0, as Ghidra sees them; Windows loads the game elsewhere, so they are
+// shifted at runtime.
 constexpr uintptr_t kGhidraImageBase = 0x140000000;
 
 // ZHM5Projectile: the interface whose slot 25 sets a new shot up, and the method that is there.
-constexpr uintptr_t kProjectileVTable = 0x141e3adc0;
+constexpr uintptr_t kProjectileVTable = 0x141e40280;
 constexpr int kSetUpSlot = 25;
-constexpr uintptr_t kSetUpFunction = 0x1406e3ba0;
+constexpr uintptr_t kSetUpFunction = 0x1406d9b00;
 
 // Where the projectile is now, measured in flight: +0xf8 of that interface (+0xe4, the translation of
 // its starting matrix at +0xc0, stays where the shot left the gun).
 constexpr size_t kPositionOffset = 0xf8;
+
+// The ammo the shot was fired with, an eAmmoType, at +0xc of that interface. Read in Ghidra, game
+// 3.290.1 (the same code in 3.300.0):
+// the weapon's firing code (0x140708510) asks the weapon for its ammo type (IFirearm slot 30, GetAmmoType)
+// and hands it to the set-up at +0x64 of the parameters; the set-up copies it here, and the projectile's
+// own slot 28 just returns it.
+constexpr size_t kAmmoTypeOffset = 0xc;
 
 constexpr int kUpdatePriority = 1;
 
@@ -46,12 +55,6 @@ constexpr size_t kMaxStoredPoints = 100000;
 constexpr float kMinStep = 0.02f;
 constexpr float kStillSecondsToLand = 0.5f;
 constexpr float kMaxFlightSeconds = 30.f;
-
-// Darts or bullets: the speed over the first tenth of a second. A tranquilizer dart was measured at about
-// 48 m/s; anything that does not travel in that range is not a dart in flight.
-constexpr float kClassifySeconds = 0.1f;
-constexpr float kMinDartSpeed = 10.f;
-constexpr float kMaxDartSpeed = 150.f;
 
 using SetUpFn = void (*)(void*, void*);
 
@@ -80,13 +83,25 @@ float Distance(const SVector3& a, const SVector3& b) {
     const float dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
     return std::sqrt(dx * dx + dy * dy + dz * dz);
 }
+
+// Only for a projectile the game has just set up: the hook is on this very class's vtable, so the object
+// is a ZHM5Projectile of the build the offsets were read in, and the set-up has just written the field.
+eAmmoType ReadAmmoType(const void* p_Projectile) {
+    return *reinterpret_cast<const eAmmoType*>(static_cast<const char*>(p_Projectile) + kAmmoTypeOffset);
+}
+
+// The three dart ammo types of the game. Everything else, whatever number it is, is another shot.
+bool IsDartAmmo(eAmmoType p_Ammo) {
+    return p_Ammo == eAmmoType::eAmmoDartTranquilizer || p_Ammo == eAmmoType::eAmmoDartEmetic ||
+        p_Ammo == eAmmoType::eAmmoDartCure;
+}
 } // namespace
 
 BulletTracer::~BulletTracer() {
     RemoveHook();
 
     // Unloading the mod does not clear the scene; release our active ammo override now.
-    RemoveCrippleBox();
+    DisableInfiniteAmmo();
 
     const ZMemberDelegate<BulletTracer, void(const SGameUpdateEvent&)> s_Delegate(this, &BulletTracer::OnFrameUpdate);
     Globals::GameLoopManager->UnregisterFrameUpdate(s_Delegate, kUpdatePriority, EUpdateMode::eUpdatePlayMode);
@@ -154,13 +169,17 @@ void BulletTracer::RemoveHook() {
     m_HookOk = false;
 }
 
-// The game sets the shot up as usual; afterwards its address goes on the list for the frame update.
+// The game sets the shot up as usual; afterwards its address goes on the list for the frame update, with
+// what the shot is. That is read now, from the ammo type the set-up has just stored in the projectile:
+// by the frame update the same projectile may already have been set up again for another shot.
 void BulletTracer::ProjectileSetUp(void* p_This, void* p_Params) {
     g_Original(p_This, p_Params);
 
     if (g_Instance && g_Instance->m_Enabled) {
+        const EKind s_Kind = IsDartAmmo(ReadAmmoType(p_This)) ? EKind::Dart : EKind::Bullet;
+
         std::scoped_lock s_Lock(g_Instance->m_Mutex);
-        g_Instance->m_NewProjectiles.push_back(p_This);
+        g_Instance->m_NewProjectiles.push_back({ p_This, s_Kind });
     }
 }
 
@@ -172,36 +191,49 @@ void BulletTracer::OnFrameUpdate(const SGameUpdateEvent& p_UpdateEvent) {
     m_HitmanInfiniteAmmo = s_Hitman && s_Hitman.m_pInterfaceRef->IsInfiniteAmmoEnabled();
 
     if (!m_Enabled) {
-        std::scoped_lock s_Lock(m_Mutex);
-        m_NewProjectiles.clear();
+        UpdateDisabled();
         return;
     }
 
     UpdateTraces(s_Delta);
 }
 
-// Dart or bullet, from the average speed since the shot. Before kClassifySeconds the shot stays unknown,
-// unless it has already ended (p_Final): then what there is decides.
-void BulletTracer::Classify(Trace& p_Trace, bool p_Final) {
-    if (p_Trace.Kind != EKind::Unknown || (!p_Final && p_Trace.Age < kClassifySeconds)) {
-        return;
+// The "Enabled" tick has just been changed in the window. Off means off for everything the mod does: its
+// infinite ammo goes at once, with the tracing, and does not come back by itself when the mod is enabled
+// again.
+void BulletTracer::OnEnabledChanged() {
+    SetSettingBool("general", "enabled", m_Enabled);
+
+    if (!m_Enabled) {
+        DisableInfiniteAmmo();
+        StopTracing();
+    }
+}
+
+// A frame with the mod's "Enabled" off: nothing of ours stays active. The window has already taken the
+// ammo override away when the tick was removed; this is the same thing again for whatever way a box of
+// ours could still be there. If the window is busy with the box right now, on its own thread, it is being
+// done already: try_lock, so this thread never waits for that one.
+void BulletTracer::UpdateDisabled() {
+    if (std::unique_lock s_AmmoLock(m_AmmoMutex, std::try_to_lock); s_AmmoLock.owns_lock()) {
+        RemoveCrippleBox();
+        m_InfiniteAmmo = false;
     }
 
-    bool s_Dart = false;
+    // Again on every frame: the hook may have queued one last shot just as the tick came off.
+    StopTracing();
+}
 
-    if (p_Trace.LastPointAge > 0.f && !p_Trace.Points.empty()) {
-        // Match the elapsed time to the sampled displacement, not to later stationary/invalid frames.
-        const float s_Speed = Distance(p_Trace.Points.front(), p_Trace.Points.back()) / p_Trace.LastPointAge;
-        s_Dart = s_Speed >= kMinDartSpeed && s_Speed <= kMaxDartSpeed;
-    }
+// The mod is off: the shots waiting for the frame update are dropped, and the ones still in the air end
+// where they are. With the hook not listening their projectiles can be reused for shots this mod never
+// sees, and a line picked up again later would jump to wherever those went. The lines drawn so far stay.
+void BulletTracer::StopTracing() {
+    std::scoped_lock s_Lock(m_Mutex);
+    m_NewProjectiles.clear();
 
-    if (s_Dart) {
-        p_Trace.Kind = EKind::Dart;
-        ++m_DartsSeen;
-    }
-    else {
-        p_Trace.Kind = EKind::Bullet;
-        ++m_BulletsSeen;
+    for (auto& s_Trace : m_Traces) {
+        s_Trace.Flying = false;
+        s_Trace.Projectile = nullptr;
     }
 }
 
@@ -218,8 +250,12 @@ void BulletTracer::UpdateTraces(float p_Delta) {
             }
 
             // SetUp has already reset reused objects. Never sample the next shot into this line.
-            if (std::find(m_NewProjectiles.begin(), m_NewProjectiles.end(), s_Trace.Projectile) != m_NewProjectiles.end()) {
-                Classify(s_Trace, true);
+            const bool s_Reused = std::any_of(
+                m_NewProjectiles.begin(), m_NewProjectiles.end(),
+                [&s_Trace](const NewProjectile& p_New) { return p_New.Projectile == s_Trace.Projectile; }
+            );
+
+            if (s_Reused) {
                 s_Trace.Flying = false;
                 s_Trace.Projectile = nullptr;
                 continue;
@@ -234,7 +270,6 @@ void BulletTracer::UpdateTraces(float p_Delta) {
 
                 if (s_Trace.Points.empty() || Distance(s_Trace.Points.back(), s_Point) >= kMinStep) {
                     s_Trace.Points.push_back(s_Point);
-                    s_Trace.LastPointAge = s_Trace.Age;
                     s_Trace.StillTime = 0.f;
                 }
                 else {
@@ -242,8 +277,6 @@ void BulletTracer::UpdateTraces(float p_Delta) {
                     s_Ended = s_Trace.StillTime >= kStillSecondsToLand;
                 }
             }
-
-            Classify(s_Trace, s_Ended);
 
             if (s_Ended) {
                 s_Trace.Flying = false;
@@ -255,19 +288,24 @@ void BulletTracer::UpdateTraces(float p_Delta) {
     TrimTraces();
 
     // The new shots, after the others, so they start with no time of their own on the clock.
-    for (void* s_Projectile : m_NewProjectiles) {
+    for (const NewProjectile& s_New : m_NewProjectiles) {
+        void* const s_Projectile = s_New.Projectile;
+
         // The game reuses projectiles: a new shot from the same one ends the old line.
         for (auto& s_Trace : m_Traces) {
             if (s_Trace.Flying && s_Trace.Projectile == s_Projectile) {
-                Classify(s_Trace, true);
                 s_Trace.Flying = false;
                 s_Trace.Projectile = nullptr;
             }
         }
 
+        // Counted here, once, as what the hook read when the shot was set up: also a shot that never
+        // moves, or one whose line is evicted at once, has been seen.
         Trace s_Trace;
         s_Trace.Projectile = s_Projectile;
         s_Trace.VTable = s_VTable;
+        s_Trace.Kind = s_New.Kind;
+        ++(s_New.Kind == EKind::Dart ? m_DartsSeen : m_BulletsSeen);
 
         float s_Pos[3];
 
@@ -318,8 +356,10 @@ void BulletTracer::OnDrawUI(bool p_HasFocus) {
 
     if (s_Expanded) {
         if (ImGui::Checkbox("Enabled", &m_Enabled)) {
-            SetSettingBool("general", "enabled", m_Enabled);
+            OnEnabledChanged();
         }
+
+        const bool s_TracingEnabled = m_Enabled;
 
         if (ImGui::Checkbox("Window always visible (also with the mod menu closed)", &m_AlwaysVisible)) {
             SetSettingBool("general", "window_always_visible", m_AlwaysVisible);
@@ -337,16 +377,18 @@ void BulletTracer::OnDrawUI(bool p_HasFocus) {
         // Only on a click, with the level loaded, as the Player mod does it: never saved, and off again on
         // the next level. Making it at load time, as soon as 47 exists, took the game down.
         // The tick shows what the game says too: ammo left infinite by something else can be turned off here.
+        // With the mod not enabled the control is greyed out: it still shows the game's state, but the mod
+        // touches nothing while it is off.
         bool s_InfiniteAmmo = m_InfiniteAmmo || m_HitmanInfiniteAmmo;
+
+        ImGui::BeginDisabled(!s_TracingEnabled);
 
         if (ImGui::Checkbox("Infinite ammo", &s_InfiniteAmmo)) {
             m_InfiniteAmmo = s_InfiniteAmmo;
             SetInfiniteAmmo();
-
-            if (m_InfiniteAmmo && !m_CrippleBoxEntity) {
-                m_InfiniteAmmo = false;
-            }
         }
+
+        ImGui::EndDisabled();
 
         ImGui::ColorEdit4("Line color", m_Color, ImGuiColorEditFlags_NoInputs);
 
@@ -390,8 +432,7 @@ void BulletTracer::OnDepthDraw3D(IRenderer* p_Renderer) {
     }
 }
 
-// A shot still unknown (its first tenth of a second) is drawn only with "Trace all shots": with darts only,
-// its line appears whole as soon as it turns out to be a dart.
+// Without "Trace all shots" only the shots fired with dart ammo are drawn.
 void BulletTracer::DrawTraces(IRenderer* p_Renderer) {
     if (!m_Enabled) {
         return;
@@ -413,10 +454,11 @@ void BulletTracer::DrawTraces(IRenderer* p_Renderer) {
 
 // Infinite ammo is a cripple box with limited ammo turned off, as the Player mod makes it. The game keeps
 // its cripple boxes on a list and recomputes 47's abilities from that list only when a box is activated or
-// deactivated (Ghidra: ZHM5CrippleBox slots 6 and 7, recompute at 0x1403e39b0). A box's destructor just
+// deactivated (Ghidra: ZHM5CrippleBox slots 6 and 7, recompute at 0x1403bebf0). A box's destructor just
 // takes it off the list, so a box deleted without Deactivate first, by hand or by the level ending, leaves
 // the ammo infinite until the game is closed: that is why the box is always deactivated here before it goes.
 void BulletTracer::SetInfiniteAmmo() {
+    std::scoped_lock s_AmmoLock(m_AmmoMutex);
     auto s_Hitman = SDK()->GetLocalPlayer();
 
     if (!m_InfiniteAmmo) {
@@ -439,20 +481,28 @@ void BulletTracer::SetInfiniteAmmo() {
         return;
     }
 
-    if (!s_Hitman || (!m_CrippleBoxEntity && !CreateCrippleBox())) {
-        return;
+    if (s_Hitman && (m_CrippleBoxEntity || CreateCrippleBox())) {
+        if (auto* s_CrippleBox = m_CrippleBoxEntity.QueryInterface<ZHM5CrippleBox>()) {
+            s_CrippleBox->m_bActivateOnStart = true;
+            s_CrippleBox->m_rHitmanCharacter = s_Hitman;
+            s_CrippleBox->m_bLimitedAmmo = false;
+            s_CrippleBox->Activate(0);
+        }
     }
 
-    auto* s_CrippleBox = m_CrippleBoxEntity.QueryInterface<ZHM5CrippleBox>();
-
-    if (!s_CrippleBox) {
-        return;
+    // No box could be made (no level loaded, for one): the tick goes back off.
+    if (!m_CrippleBoxEntity) {
+        m_InfiniteAmmo = false;
     }
+}
 
-    s_CrippleBox->m_bActivateOnStart = true;
-    s_CrippleBox->m_rHitmanCharacter = s_Hitman;
-    s_CrippleBox->m_bLimitedAmmo = false;
-    s_CrippleBox->Activate(0);
+// Takes away the infinite ammo this mod has turned on, and only that: ammo made infinite by another mod
+// or by the game is not ours to touch here (unticking "Infinite ammo" by hand is what resets that).
+// Safe to call at any time and any number of times: with no box of ours there is nothing to do.
+void BulletTracer::DisableInfiniteAmmo() {
+    std::scoped_lock s_AmmoLock(m_AmmoMutex);
+    RemoveCrippleBox();
+    m_InfiniteAmmo = false;
 }
 
 bool BulletTracer::CreateCrippleBox() {
@@ -481,6 +531,7 @@ bool BulletTracer::CreateCrippleBox() {
 }
 
 // Deactivate first, so that the game recomputes the ammo without this box; then delete it.
+// Called with m_AmmoMutex held.
 void BulletTracer::RemoveCrippleBox() {
     if (!m_CrippleBoxEntity) {
         return;
@@ -498,8 +549,7 @@ void BulletTracer::RemoveCrippleBox() {
 // The box is switched off here, while 47 and the scene are still there: left to the scene, it would be
 // deleted without Deactivate and the ammo would stay infinite.
 DEFINE_PLUGIN_DETOUR(BulletTracer, void, OnClearScene, ZEntitySceneContext* th, bool p_FullyUnloadScene) {
-    RemoveCrippleBox();
-    m_InfiniteAmmo = false;
+    DisableInfiniteAmmo();
     m_HitmanInfiniteAmmo = false;
 
     std::scoped_lock s_Lock(m_Mutex);
