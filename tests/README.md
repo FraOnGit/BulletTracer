@@ -40,11 +40,31 @@ the box takes its mutex.
 
 Not compiled into the harness, so not covered: the window (`OnDrawUI`, which only calls `OnEnabledChanged` and
 `SetInfiniteAmmo` and greys the control out), installing and removing the vtable hook, creating the box
-entity, and the two readers of the projectile's memory. These checks also cannot validate vtable addresses,
-the offsets read from the game's projectile, the Windows SEH position reader, the engine's real threading, or
-the game's entity/ability implementation.
+entity, and the two readers of the projectile's memory. These checks also cannot validate the offsets read
+from the game's projectile, the Windows SEH position reader, the engine's real threading, or the game's
+entity/ability implementation.
 
-Before release, build the DLL against ZHMModSDK 4.2.1 on Windows and check in HITMAN 3.290.1:
+## Address search
+
+After the regression tests the runner builds `tests/scan_tests.cpp`, which includes `Src/GameScan.h` and
+`Src/BulletTracerScan.h` as they are. It first checks the search on a small made-up executable image: a vtable
+found by RTTI name and base offset, a global found through a byte pattern, and every way the search must give
+up (a name that is not there, two candidates, patterns that disagree, a slot 25 that is not the known set-up).
+
+Then, for each game executable listed in `HITMAN3_EXES` (`version=path` entries separated by `;`, version as
+the tests know it: `3.2xx` for the build before 3.290.1, `3.290.1.0`, `3.300.0.0`, `3.300.1.0`), it lays the
+file out and relocates it as Windows loads it, runs the mod's real search on it, and compares what it finds
+with the addresses read in Ghidra for that build. Without `HITMAN3_EXES` only the made-up image is tested.
+
+```bat
+set HITMAN3_EXES=3.300.1.0=C:\copies\HITMAN3-3.300.1.0.exe;3.300.0.0=C:\copies\HITMAN3-3.300.0.0.exe
+```
+
+Use copies of the executable, not the one the game is running from.
+
+## In game
+
+Before release, build the DLL against ZHMModSDK 4.2.1 on Windows and check in HITMAN 3.300.1:
 
 1. Enable infinite ammo, then disable BulletTracer through the SDK Mods list. Ammo should return to normal
    when no other mod or game mechanic provides infinite ammo. Re-enable BulletTracer and repeat.

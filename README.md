@@ -18,7 +18,7 @@ at long range.
 
 ## Requirements
 
-- HITMAN World of Assassination (tested on version 3.300.0, Steam). Version 3.290.1 needs Bullet Tracer 1.0.2; older game versions need Bullet Tracer 1.0.1.
+- HITMAN World of Assassination (tested on version 3.300.1, Steam). From 1.1.0 the mod finds the game code it needs by itself when the game starts, so game updates that only move code around no longer break it; its address search is also checked on 3.290.1 and 3.300.0.
 - [ZHMModSDK](https://github.com/OrfeasZ/ZHMModSDK/releases) 4.2.1.
 
 ## Install
@@ -37,6 +37,10 @@ Each shot in the game is a `ZHM5Projectile`. The mod swaps one method of that cl
 up) for its own, which calls the original and notes the projectile's address and its ammo type. From then on the
 mod reads the projectile's position every frame and adds it to the line, until the projectile stops moving.
 
+No game addresses are written in the mod. When the game starts, it finds the projectile class by its name (the
+game keeps the names of its C++ classes) and checks that the method it swaps starts exactly as the one it was
+written for. If either check fails, the mod stays off.
+
 Darts and bullets are told apart by ammo type. When a weapon fires, the game asks it for its ammo type and stores
 the answer in the projectile it sets up; the mod reads it from there. Tranquilizer, emetic and cure dart ammo
 are darts, everything else is another shot. How far or how fast the shot is seen to travel plays no part: a bullet
@@ -44,9 +48,9 @@ stopped by a wall right in front of the gun moves as little in a frame as a dart
 
 ## Troubleshooting
 
-- **The window says "Not active: the game's projectile code is not where it was expected"**: the game has been
-  updated and the addresses the mod uses have moved. The mod turns itself off instead of patching the wrong code;
-  it needs an update.
+- **The window says "Not active: the game's projectile code was not recognised in this build"**: a game update
+  changed the code the mod hooks itself, not just its place. The mod turns itself off instead of patching the
+  wrong code; it needs an update. The SDK log says what was not found.
 - **"Darts seen" goes up but no line appears**: check that **Enabled** is ticked and the line color is not
   transparent.
 - The SDK log is `HITMAN 3/Retail/ZHMModLoader.log`.
@@ -65,7 +69,9 @@ The mod is built inside the ZHMModSDK source tree:
 
 Run `python3 tests/run_tests.py` with Python 3 and a C++17 compiler: GCC or Clang available as `c++` (or set
 `CXX`), or MSVC with `CXX=cl` from a Developer Command Prompt. These portable tests exercise the production
-tracing, classification and cleanup methods with simulated game objects. They do not replace a Windows DLL build or in-game validation. See [tests/README.md](tests/README.md).
+tracing, classification and cleanup methods with simulated game objects, and the address search on a made-up
+executable image and, if you point them at copies of the game's executable (`HITMAN3_EXES`), on real game builds.
+They do not replace a Windows DLL build or in-game validation. See [tests/README.md](tests/README.md).
 
 ## Credits
 

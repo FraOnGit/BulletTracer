@@ -84,7 +84,7 @@ private:
     float m_Color[4] = { 1.f, 0.35f, 0.1f, 1.f };
 
     // The hook.
-    uintptr_t m_ModuleDelta = 0;
+    uintptr_t m_ProjectileVTable = 0; // Found when the game starts (BulletTracerScan.h).
     void** m_Slot = nullptr;
     bool m_HookOk = false;
 

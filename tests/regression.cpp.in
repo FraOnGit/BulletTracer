@@ -172,7 +172,7 @@ public:
     bool m_Enabled = true, m_AllShots = false, m_InfiniteAmmo = false, m_SavedEnabled = true;
     bool m_HitmanInfiniteAmmo = false;
     float m_Color[4] = {};
-    uintptr_t m_ModuleDelta = 0;
+    uintptr_t m_ProjectileVTable = kProjectileVTable;
     std::mutex m_Mutex, m_AmmoMutex;
     std::vector<NewProjectile> m_NewProjectiles;
     std::vector<Trace> m_Traces;
