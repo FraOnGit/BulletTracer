@@ -38,15 +38,26 @@ def words(value):
             for word in shlex.split(value, posix=False)]
 
 
-def compile_command(cpp, binary):
+def compile_command(cpp, binary, includes=()):
     compiler = words(os.environ.get("CXX", "c++"))
     extra = words(os.environ.get("CXXFLAGS", ""))
     # The detour takes the game's parameters and uses none of them: not a defect of the harness.
     if Path(compiler[0]).stem.lower() == "cl":
-        return compiler + ["/nologo", "/std:c++17", "/EHsc", "/W4", "/WX", "/wd4100"] + extra + [
+        return compiler + ["/nologo", "/std:c++17", "/EHsc", "/W4", "/WX", "/wd4100"] + [
+            f"/I{path}" for path in includes] + extra + [
             str(cpp), f"/Fe{binary}", f"/Fo{binary.with_suffix('.obj')}"]
     return compiler + ["-std=c++17", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
-                       "-pthread"] + extra + [str(cpp), "-o", str(binary)]
+                       "-pthread"] + [f"-I{path}" for path in includes] + extra + [str(cpp), "-o", str(binary)]
+
+
+def executables():
+    """Game executables for the address-search tests, from $HITMAN3_EXES: "version=path" entries separated
+    by ";" (version as the tests know it, e.g. 3.300.1.0). None given: only the made-up image is tested."""
+    arguments = []
+    for entry in filter(None, os.environ.get("HITMAN3_EXES", "").split(";")):
+        version, _, path = entry.partition("=")
+        arguments += ["--exe", version.strip(), path.strip()]
+    return arguments
 
 
 def main():
@@ -77,6 +88,12 @@ def main():
         # A test that deadlocks must fail, not hang the run.
         subprocess.run(compile_command(cpp, binary), check=True, timeout=600)
         subprocess.run([str(binary)], check=True, timeout=120)
+
+        # The address search, compiled straight from Src/ (it is plain C++).
+        scan = Path(directory) / ("scan_tests.exe" if os.name == "nt" else "scan_tests")
+        subprocess.run(compile_command(ROOT / "tests/scan_tests.cpp", scan, [ROOT / "Src"]),
+                       check=True, timeout=600)
+        subprocess.run([str(scan)] + executables(), check=True, timeout=300)
 
 
 if __name__ == "__main__":

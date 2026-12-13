@@ -1,4 +1,5 @@
 #include "BulletTracer.h"
+#include "BulletTracerScan.h"
 
 #include <Globals.h>
 #include <Hooks.h>
@@ -23,24 +24,19 @@
 #include <cmath>
 
 namespace {
-constexpr const char* kVersion = "1.0.3";
+constexpr const char* kVersion = "1.1.0";
 
-// Addresses for game 3.300.0.0, as Ghidra sees them; Windows loads the game elsewhere, so they are
-// shifted at runtime.
-constexpr uintptr_t kGhidraImageBase = 0x140000000;
-
-// ZHM5Projectile: the interface whose slot 25 sets a new shot up, and the method that is there.
-constexpr uintptr_t kProjectileVTable = 0x141e40280;
-constexpr int kSetUpSlot = 25;
-constexpr uintptr_t kSetUpFunction = 0x1406d9b00;
+// No game addresses are written here: when the game starts, the mod finds the projectile's vtable by its
+// class name and checks that its slot 25 is the set-up it knows (Src/BulletTracerScan.h), so a game update
+// that only moves code around does not break it.
 
 // Where the projectile is now, measured in flight: +0xf8 of that interface (+0xe4, the translation of
 // its starting matrix at +0xc0, stays where the shot left the gun).
 constexpr size_t kPositionOffset = 0xf8;
 
 // The ammo the shot was fired with, an eAmmoType, at +0xc of that interface. Read in Ghidra, game
-// 3.290.1 (the same code in 3.300.0):
-// the weapon's firing code (0x140708510) asks the weapon for its ammo type (IFirearm slot 30, GetAmmoType)
+// 3.290.1 (the same code in 3.300.0 and 3.300.1):
+// the weapon's firing code (0x140708980 in 3.300.1) asks the weapon for its ammo type (IFirearm slot 30, GetAmmoType)
 // and hands it to the set-up at +0x64 of the parameters; the set-up copies it here, and the projectile's
 // own slot 28 just returns it.
 constexpr size_t kAmmoTypeOffset = 0xc;
@@ -84,6 +80,31 @@ float Distance(const SVector3& a, const SVector3& b) {
     return std::sqrt(dx * dx + dy * dy + dz * dz);
 }
 
+// The game's sections that can be read from start to end: the search must never touch a hole.
+GameScan::Image LoadedGameImage() {
+    GameScan::Image s_Image = GameScan::FromLoaded(GetModuleHandleA(nullptr));
+
+    const auto s_Unreadable = [](const GameScan::Section& p_Section) {
+        for (uintptr_t a = p_Section.Start; a < p_Section.End;) {
+            MEMORY_BASIC_INFORMATION s_Info {};
+
+            if (!VirtualQuery(reinterpret_cast<const void*>(a), &s_Info, sizeof(s_Info)) ||
+                s_Info.State != MEM_COMMIT || (s_Info.Protect & (PAGE_NOACCESS | PAGE_GUARD))) {
+                return true;
+            }
+
+            a = reinterpret_cast<uintptr_t>(s_Info.BaseAddress) + s_Info.RegionSize;
+        }
+
+        return false;
+    };
+
+    s_Image.Sections.erase(
+        std::remove_if(s_Image.Sections.begin(), s_Image.Sections.end(), s_Unreadable), s_Image.Sections.end()
+    );
+    return s_Image;
+}
+
 // Only for a projectile the game has just set up: the hook is on this very class's vtable, so the object
 // is a ZHM5Projectile of the build the offsets were read in, and the set-up has just written the field.
 eAmmoType ReadAmmoType(const void* p_Projectile) {
@@ -115,8 +136,6 @@ void BulletTracer::Init() {
 }
 
 void BulletTracer::OnEngineInitialized() {
-    m_ModuleDelta = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr)) - kGhidraImageBase;
-
     m_Enabled = GetSettingBool("general", "enabled", true);
     m_AlwaysVisible = GetSettingBool("general", "window_always_visible", false);
     m_UseDepth = GetSettingBool("general", "use_depth", false);
@@ -128,15 +147,25 @@ void BulletTracer::OnEngineInitialized() {
     InstallHook();
 }
 
-// Swaps slot 25 of the projectile's vtable for ours, only if it still holds the method Ghidra saw: after a
-// game update the addresses move, and then the mod stays off rather than patch the wrong thing.
+// Swaps slot 25 of the projectile's vtable for ours, once the search has found the vtable and recognised the
+// set-up in that slot. If it has not (a game update that changed the code itself), the mod stays off rather
+// than patch the wrong thing.
 void BulletTracer::InstallHook() {
-    auto** s_Slot = reinterpret_cast<void**>(kProjectileVTable + m_ModuleDelta) + kSetUpSlot;
+    BulletTracerScan::Addresses s_Addresses;
 
-    if (reinterpret_cast<uintptr_t>(*s_Slot) != kSetUpFunction + m_ModuleDelta) {
-        Logger::Error("[BulletTracer] The projectile's vtable is not what was expected (game updated?). Not hooking.");
+    if (const char* s_Missing = BulletTracerScan::Resolve(LoadedGameImage(), s_Addresses)) {
+        Logger::Error("[BulletTracer] {} was not found in this build of the game (game updated?). Not hooking.", s_Missing);
         return;
     }
+
+    auto** s_Slot = reinterpret_cast<void**>(s_Addresses.ProjectileVTable) + BulletTracerScan::kSetUpSlot;
+
+    if (reinterpret_cast<uintptr_t>(*s_Slot) != s_Addresses.SetUp) {
+        Logger::Error("[BulletTracer] The projectile's slot 25 is not the set-up found (another mod?). Not hooking.");
+        return;
+    }
+
+    m_ProjectileVTable = s_Addresses.ProjectileVTable;
 
     DWORD s_Old = 0;
 
@@ -239,7 +268,7 @@ void BulletTracer::StopTracing() {
 
 void BulletTracer::UpdateTraces(float p_Delta) {
     std::scoped_lock s_Lock(m_Mutex);
-    const uintptr_t s_VTable = kProjectileVTable + m_ModuleDelta;
+    const uintptr_t s_VTable = m_ProjectileVTable;
 
     // The shots already in the air. With the game paused no game time passes: nothing moves, and nothing
     // may count as landed.
@@ -402,7 +431,7 @@ void BulletTracer::OnDrawUI(bool p_HasFocus) {
         ImGui::Separator();
 
         if (!m_HookOk) {
-            ImGui::TextWrapped("Not active: the game's projectile code is not where it was expected (game updated?).");
+            ImGui::TextWrapped("Not active: the game's projectile code was not recognised in this build (game updated?).");
         }
         else {
             std::scoped_lock s_Lock(m_Mutex);
@@ -454,7 +483,7 @@ void BulletTracer::DrawTraces(IRenderer* p_Renderer) {
 
 // Infinite ammo is a cripple box with limited ammo turned off, as the Player mod makes it. The game keeps
 // its cripple boxes on a list and recomputes 47's abilities from that list only when a box is activated or
-// deactivated (Ghidra: ZHM5CrippleBox slots 6 and 7, recompute at 0x1403bebf0). A box's destructor just
+// deactivated (Ghidra: ZHM5CrippleBox slots 6 and 7, recompute at 0x1404027d0). A box's destructor just
 // takes it off the list, so a box deleted without Deactivate first, by hand or by the level ending, leaves
 // the ammo infinite until the game is closed: that is why the box is always deactivated here before it goes.
 void BulletTracer::SetInfiniteAmmo() {

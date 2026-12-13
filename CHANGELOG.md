@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.1.0
+
+- Works with the game update 3.300.1 (ZHMModSDK still 4.2.1).
+- No more game addresses in the mod: when the game starts it finds the projectile class by its RTTI name and
+  checks the method it hooks by its first bytes, so updates that only move the game's code around no longer need
+  a new version. The search was checked on four game builds (the one before 3.290.1, 3.290.1, 3.300.0, 3.300.1).
+- Address-search tests (`tests/scan_tests.cpp`), run by `tests/run_tests.py`: on a made-up executable image,
+  and on real game executables when `HITMAN3_EXES` lists them.
+
 ## 1.0.3
 
 - Works with the game update 3.300.0 (ZHMModSDK still 4.2.1). The update moved the game code the mod hooks, so
